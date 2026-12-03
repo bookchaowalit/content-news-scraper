@@ -4,6 +4,7 @@
 #
 # Usage:
 #   SOLO_DATA_LAKE_ROOT=/path/to/solo-data-lake \
+#   SOLO_BOOK_DEV_ROOT=/path/to/book-dev \
 #   SOLO_EMPIRE_DATA_LAKE_URI=/absolute/path/to/lake bash setup_cron.sh plan
 #   bash setup_cron.sh install
 #   bash setup_cron.sh remove
@@ -35,6 +36,9 @@ require_control_plane() {
         echo "Cannot find data-lake Python wrapper: ${PYTHON_WRAPPER}" >&2
         return 1
     fi
+    LAKE_RUNTIME_ROOT="$(cd -- "${LAKE_RUNTIME_ROOT}" && pwd)"
+    CONTROL_PLANE_RUNNER="${LAKE_RUNTIME_ROOT}/infra/scripts/data_lake/run_news_capture.py"
+    PYTHON_WRAPPER="${LAKE_RUNTIME_ROOT}/infra/scripts/setup/run-python3.sh"
 }
 
 require_python_runtime() {
@@ -65,9 +69,11 @@ require_lake_for_install() {
 
 cron_entry() {
     local lake_uri="$1"
+    local book_dev_root="$2"
     require_control_plane
-    printf '15 */2 * * * cd %s && %s %s --lake-uri %s --lock-path %s --limit 50 --attempts 2 --collector-timeout-seconds 120 --json >> %s 2>&1 %s\n' \
+    printf '15 */2 * * * cd %s && SOLO_BOOK_DEV_ROOT=%s %s %s --lake-uri %s --lock-path %s --limit 50 --attempts 2 --collector-timeout-seconds 120 --json >> %s 2>&1 %s\n' \
         "$(shell_quote "${LAKE_RUNTIME_ROOT}")" \
+        "$(shell_quote "${book_dev_root}")" \
         "$(shell_quote "${PYTHON_WRAPPER}")" \
         "$(shell_quote "${CONTROL_PLANE_RUNNER}")" \
         "$(shell_quote "${lake_uri}")" \
@@ -79,10 +85,18 @@ cron_entry() {
 install_cron() {
     require_python_runtime
     require_lake_for_install
+    if [ -z "${SOLO_BOOK_DEV_ROOT:-}" ] || [ ! -d "${SOLO_BOOK_DEV_ROOT}/github/bookchaowalit" ]; then
+        echo "Refusing cron install: set SOLO_BOOK_DEV_ROOT to the folder containing github/bookchaowalit" >&2
+        return 1
+    fi
+    local book_dev_root entry
+    book_dev_root="$(cd -- "${SOLO_BOOK_DEV_ROOT}" && pwd)"
+    entry="$(cron_entry "${SOLO_EMPIRE_DATA_LAKE_URI}" "${book_dev_root}")"
     mkdir -p "${PROJECT_DIR}/data/logs" "${PROJECT_DIR}/data/exported"
-    remove_cron_silent
-    entry="$(cron_entry "${SOLO_EMPIRE_DATA_LAKE_URI}")"
-    (crontab -l 2>/dev/null || true; printf '%s\n' "${entry}") | crontab -
+    {
+        crontab -l 2>/dev/null | grep -Fv -- "${CRON_TAG}" || true
+        printf '%s\n' "${entry}"
+    } | crontab -
     echo "Cron installed every 2 hours at minute 15"
     echo "Control plane: ${CONTROL_PLANE_RUNNER}"
     echo "Lake: ${SOLO_EMPIRE_DATA_LAKE_URI}"
@@ -96,7 +110,7 @@ show_plan() {
     echo "Schedule: every 2 hours at minute 15"
     echo "Lake: ${lake_uri}"
     echo "Command:"
-    cron_entry "${lake_uri}"
+    cron_entry "${lake_uri}" "${SOLO_BOOK_DEV_ROOT:-SET_SOLO_BOOK_DEV_ROOT}"
 }
 
 remove_cron_silent() {

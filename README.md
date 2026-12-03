@@ -22,7 +22,7 @@ Python
 ```bash
 uv sync --frozen --all-extras          # runtime + dev tools + data-lake runtime + sentry extra
 uv run python scripts/run_feeds.py --limit 20   # live publisher traffic: run only when approved
-bash setup_cron.sh plan      # read-only; prints the data-lake runner entry
+bash setup_cron.sh plan      # read-only; see the data-lake settings below
 bash setup_cron.sh status
 ```
 
@@ -68,16 +68,17 @@ it with an explicit lake before any installation:
 
 ```bash
 SOLO_DATA_LAKE_ROOT=/path/to/solo-data-lake \
+SOLO_BOOK_DEV_ROOT=/path/to/book-dev \
 SOLO_EMPIRE_DATA_LAKE_URI=/absolute/path/to/shared/lake bash setup_cron.sh plan
 ```
 
-Installation requires `SOLO_EMPIRE_DATA_LAKE_URI` and refuses a missing or
-non-writable local path. When approved, `bash setup_cron.sh install` runs the
-bounded runner every two hours at minute 15, writes JSON logs, and keeps the
-collector lock shared with the domain boundary. It uses the
-data-lake `infra/scripts/setup/run-python3.sh` runtime (`SOLO_DATA_LAKE_ROOT`) and checks for `duckdb`,
-`feedparser`, and `pyarrow` before installing. The plan command never edits
-crontab.
+Pass the same three settings to `bash setup_cron.sh install` after approval.
+`SOLO_BOOK_DEV_ROOT` points to the directory containing `github/bookchaowalit`
+and is passed to the runner by the cron entry. Installation checks that a
+local lake exists and is writable and that the data-lake Python runtime
+includes `duckdb`, `feedparser`, and `pyarrow`. The runner executes every two
+hours at minute 15, writes JSON logs, and uses the collector's shared lock.
+`plan` reads the settings and prints the entry without editing the crontab.
 
 ## Polite collection
 
