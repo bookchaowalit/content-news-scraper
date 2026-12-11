@@ -7,7 +7,7 @@ FROM python:3.12-slim
 # data-lake-pipelines at a reviewed commit; bump deliberately.
 ARG DATA_LAKE_PIPELINES_REF=3c9cc2ab17ab70fb202cf8361951bde6d21c3e3a
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv
 ENV UV_LINK_MODE=copy PYTHONUNBUFFERED=1 PYTHONUTF8=1 \
     SOLO_BOOK_DEV_ROOT=/bookdev PIPELINES_ROOT=/app/data-lake-pipelines
 
