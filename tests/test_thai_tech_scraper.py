@@ -49,7 +49,7 @@ class ThaiTechNewsScraperTests(unittest.TestCase):
                 limit=10,
                 output_dir=temp_dir,
             )
-            with patch("news.http.httpx.AsyncClient.get", return_value=FakeResponse(self.raw)):
+            with patch("news.http._download", return_value=FakeResponse(self.raw)):
                 result = asyncio.run(scraper.run())
 
             self.assertEqual(result[0]["source"], "thai_tech_news")

@@ -12,11 +12,9 @@ control plane stops the whole collector (four feeds, one after the other) at
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -29,6 +27,7 @@ DEFAULT_BUDGET = 25.0
 DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF = 2.0
 MAX_RETRY_AFTER = 60.0
+COOLDOWN_DIR = Path.home() / ".cache" / "book-news-scraping" / "cooldown"
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
@@ -43,26 +42,47 @@ def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
     return fallback
 
 
+def _download(url: str, *, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
+    """GET whose body stops arriving after ``limit`` seconds; the connection is closed then."""
+    end = time.monotonic() + limit
+    body = bytearray()
+    with httpx.stream("GET", url, headers=headers, timeout=timeout, follow_redirects=True) as response:
+        for chunk in response.iter_bytes():
+            body += chunk
+            if time.monotonic() >= end:
+                raise httpx.ReadTimeout("time budget used up")
+        kept = {k: v for k, v in response.headers.items() if k.lower() == "retry-after"}
+        return httpx.Response(response.status_code, headers=kept, content=bytes(body), request=response.request)
+
+
 def _get(url: str, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
-    """GET that returns or raises within ``limit`` seconds of wall time.
+    """``_download`` that returns or raises within ``limit`` seconds of wall time.
 
-    httpx applies its timeout to each network step, so redirects or a body that trickles in can
-    take far longer. At the limit the request is cancelled and its connection closed.
+    httpx applies its timeout to each network step and none to the DNS lookup, so the download runs
+    in a daemon thread. One left behind ends by itself at its next network step or timeout, and it
+    does not keep the process alive.
     """
+    done: list[httpx.Response] = []
+    failed: list[Exception] = []
 
-    async def fetch() -> httpx.Response:
-        async with asyncio.timeout(limit), httpx.AsyncClient() as client:
-            return await client.get(url, headers=headers, timeout=timeout, follow_redirects=True)
+    def work() -> None:
+        try:
+            done.append(_download(url, headers=headers, timeout=timeout, limit=limit))
+        except Exception as exc:  # noqa: BLE001 - raised again in the caller's thread
+            failed.append(exc)
 
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:  # the adapters call this from inside their own event loop
-            return pool.submit(asyncio.run, fetch()).result()
-    except TimeoutError as exc:
-        raise httpx.ReadTimeout("time budget used up") from exc
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if failed:
+        raise failed[0]
+    if not done:
+        raise httpx.ReadTimeout("time budget used up")
+    return done[0]
 
 
 def _cooldown_file(url: str) -> Path:
-    return Path(tempfile.gettempdir()) / f"book-news-cooldown-{hashlib.sha256(url.encode()).hexdigest()[:16]}"
+    return COOLDOWN_DIR / hashlib.sha256(url.encode()).hexdigest()[:16]
 
 
 def _cooldown_left(url: str) -> float:
@@ -75,6 +95,7 @@ def _cooldown_left(url: str) -> float:
 
 def _save_cooldown(url: str, seconds: float) -> None:
     try:
+        COOLDOWN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         _cooldown_file(url).write_text(str(time.time() + seconds))
     except OSError:
         pass  # only a courtesy to the publisher: the fetch has failed either way
@@ -119,7 +140,7 @@ def fetch_bytes(
             if status in RETRYABLE_STATUS:
                 last_error = f"HTTP {status}"
                 delay = _retry_after_seconds(response, delay)
-                if "Retry-After" in response.headers and clock() + delay >= end:
+                if "Retry-After" in response.headers and (attempt == attempts or clock() + delay >= end):
                     _save_cooldown(url, delay)
             else:
                 response.raise_for_status()

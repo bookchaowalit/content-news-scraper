@@ -83,9 +83,11 @@ hours at minute 15, writes JSON logs, and uses the collector's shared lock.
 ## Polite collection
 
 All four adapters fetch through `news/http.py`: one identifying
-`User-Agent` (`book-news-scraping/1.0`), a 30 s timeout, and at most three
-attempts with exponential backoff (2 s, 4 s) that retry only timeouts,
-connection errors, HTTP 429 (honouring `Retry-After`, capped at 60 s) and 5xx.
+`User-Agent` (`book-news-scraping/1.0`), a 10 s timeout per network step, 25 s
+in all per feed, and at most three attempts with exponential backoff (2 s, 4 s)
+that retry only timeouts, connection errors, HTTP 429 and 5xx. `Retry-After` is
+honoured up to 60 s; a wait that does not fit is kept in
+`~/.cache/book-news-scraping/cooldown/`, so a rerun does not ask again too early.
 403/404 fail immediately. `scripts/run_feeds.py` isolates publishers: a failing
 feed is reported as `{"source": ..., "error": "<ExceptionClass>"}` (no payload
 text) while the others still run, and the exit code is 1 if any feed failed.
