@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 
-from news.http import USER_AGENT, FeedFetchError, fetch_bytes
+from news.http import USER_AGENT, FeedFetchError, _download, fetch_bytes
 
 
 def _response(status: int, content: bytes = b"<rss/>", headers=None) -> httpx.Response:
@@ -92,6 +92,34 @@ class FetchBytesTests(unittest.TestCase):
             self.assertTrue(closed.wait(2))
         self.assertLess(time.monotonic() - started, 2)
         self.assertIn("ReadTimeout", str(ctx.exception))
+
+    def test_slow_error_body_does_not_hide_retry_after(self):
+        class Never(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("the body of a 429 is not read")
+
+        limited = httpx.Response(429, headers={"Retry-After": "60"}, stream=Never())
+        with patch("news.http.httpx.HTTPTransport.handle_request", return_value=limited) as send:
+            for _ in range(2):
+                with self.assertRaises(FeedFetchError):
+                    fetch_bytes("https://publisher.example/feed", source="Demo")
+        self.assertEqual(send.call_count, 1)
+
+    def test_redirect_is_followed_but_not_after_the_limit(self):
+        def answer(request):
+            if request.url.path == "/feed":
+                time.sleep(pause)
+                return httpx.Response(302, headers={"Location": "/new"})
+            return httpx.Response(200, content=b"<rss/>")
+
+        with patch("news.http.httpx.HTTPTransport.handle_request", side_effect=answer) as send:
+            pause = 0
+            response = _download("https://publisher.example/feed", headers={}, timeout=1, limit=5)
+            self.assertEqual((response.content, send.call_count), (b"<rss/>", 2))
+            pause = 0.1
+            with self.assertRaises(httpx.ReadTimeout):
+                _download("https://publisher.example/feed", headers={}, timeout=1, limit=0.05)
+            self.assertEqual(send.call_count, 3)
 
     def test_stalled_lookup_does_not_outlast_the_budget(self):
         release = threading.Event()

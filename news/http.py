@@ -28,6 +28,7 @@ DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF = 2.0
 MAX_RETRY_AFTER = 60.0
 COOLDOWN_DIR = Path.home() / ".cache" / "book-news-scraping" / "cooldown"
+MAX_REDIRECTS = 5
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
@@ -43,16 +44,25 @@ def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
 
 
 def _download(url: str, *, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
-    """GET whose body stops arriving after ``limit`` seconds; the connection is closed then."""
+    """GET that starts no step after ``limit`` seconds; the connection is closed then."""
     end = time.monotonic() + limit
-    body = bytearray()
-    with httpx.stream("GET", url, headers=headers, timeout=timeout, follow_redirects=True) as response:
-        for chunk in response.iter_bytes():
-            body += chunk
+    with httpx.Client(headers=headers, timeout=timeout) as client:
+        for _ in range(MAX_REDIRECTS + 1):
             if time.monotonic() >= end:
                 raise httpx.ReadTimeout("time budget used up")
-        kept = {k: v for k, v in response.headers.items() if k.lower() == "retry-after"}
-        return httpx.Response(response.status_code, headers=kept, content=bytes(body), request=response.request)
+            with client.stream("GET", url) as response:
+                if response.next_request is not None:  # its body is not needed
+                    url = str(response.next_request.url)
+                    continue
+                kept = {k: v for k, v in response.headers.items() if k.lower() == "retry-after"}
+                body = bytearray()
+                if response.status_code not in RETRYABLE_STATUS:  # those are decided by the headers alone
+                    for chunk in response.iter_bytes():
+                        body += chunk
+                        if time.monotonic() >= end:
+                            raise httpx.ReadTimeout("time budget used up")
+                return httpx.Response(response.status_code, headers=kept, content=bytes(body), request=response.request)
+    raise httpx.TooManyRedirects("too many redirects")
 
 
 def _get(url: str, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
