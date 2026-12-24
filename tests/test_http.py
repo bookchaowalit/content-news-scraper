@@ -4,6 +4,8 @@ import gzip
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from unittest.mock import patch
 
 import httpx
@@ -113,13 +115,35 @@ class FetchBytesTests(unittest.TestCase):
             return httpx.Response(200, content=b"<rss/>")
 
         with patch("news.http.httpx.HTTPTransport.handle_request", side_effect=answer) as send:
-            pause = 0
+            pause = 0.0
             response = _download("https://publisher.example/feed", headers={}, timeout=1, limit=5)
             self.assertEqual((response.content, send.call_count), (b"<rss/>", 2))
             pause = 0.1
             with self.assertRaises(httpx.ReadTimeout):
                 _download("https://publisher.example/feed", headers={}, timeout=1, limit=0.05)
             self.assertEqual(send.call_count, 3)
+
+    def test_late_headers_do_not_start_the_body(self):
+        class Never(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("the body is not read after the limit")
+
+        def late(_request):
+            time.sleep(0.1)
+            return httpx.Response(200, stream=Never())
+
+        with patch("news.http.httpx.HTTPTransport.handle_request", side_effect=late):
+            with self.assertRaises(httpx.ReadTimeout):
+                _download("https://publisher.example/feed", headers={}, timeout=1, limit=0.05)
+
+    def test_retry_after_may_be_a_date(self):
+        when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=50), usegmt=True)
+        waits: list[float] = []
+        answers = [_response(429, headers={"Retry-After": when}), _response(200)]
+        with patch("news.http._download", side_effect=answers):
+            fetch_bytes("https://publisher.example/feed", source="Demo", budget=120, sleep=waits.append)
+        self.assertGreater(waits[0], 45)
+        self.assertLessEqual(waits[0], 50)
 
     def test_stalled_lookup_does_not_outlast_the_budget(self):
         release = threading.Event()

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
@@ -40,7 +41,11 @@ def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
     raw = response.headers.get("Retry-After", "").strip()
     if raw.isdigit():
         return min(float(raw), MAX_RETRY_AFTER)
-    return fallback
+    try:
+        wait = parsedate_to_datetime(raw).timestamp() - time.time()
+    except (ValueError, OverflowError):
+        return fallback
+    return min(max(wait, 0.0), MAX_RETRY_AFTER)
 
 
 def _download(url: str, *, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
@@ -51,6 +56,8 @@ def _download(url: str, *, headers: dict[str, str], timeout: float, limit: float
             if time.monotonic() >= end:
                 raise httpx.ReadTimeout("time budget used up")
             with client.stream("GET", url) as response:
+                if time.monotonic() >= end and response.status_code not in RETRYABLE_STATUS:
+                    raise httpx.ReadTimeout("time budget used up")
                 if response.next_request is not None:  # its body is not needed
                     url = str(response.next_request.url)
                     continue
