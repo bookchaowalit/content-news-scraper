@@ -20,7 +20,8 @@ class FetchBytesTests(unittest.TestCase):
         self.assertEqual(body, b"<rss/>")
         kwargs = get.call_args.kwargs
         self.assertEqual(kwargs["headers"]["User-Agent"], USER_AGENT)
-        self.assertEqual(kwargs["timeout"], 30.0)
+        self.assertLessEqual(kwargs["timeout"], 10.0)
+        self.assertGreater(kwargs["timeout"], 9.0)
 
     def test_retries_transient_status_then_succeeds(self):
         sleeps: list[float] = []
@@ -50,8 +51,32 @@ class FetchBytesTests(unittest.TestCase):
         sleeps: list[float] = []
         responses = [_response(429, headers={"Retry-After": "3600"}), _response(200)]
         with patch("news.http.httpx.get", side_effect=responses):
-            fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleeps.append)
+            fetch_bytes("https://publisher.example/feed", source="Demo", budget=120, sleep=sleeps.append)
         self.assertEqual(sleeps, [60.0])
+
+    def test_slow_publisher_stops_within_the_budget(self):
+        now = [0.0]
+
+        def slow(*_args, timeout, **_kwargs):
+            now[0] += timeout
+            raise httpx.ReadTimeout("slow")
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with patch("news.http.httpx.get", side_effect=slow):
+            with self.assertRaises(FeedFetchError):
+                fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleep, clock=lambda: now[0])
+        # Four feeds run one after the other inside the control plane's 120 s.
+        self.assertLessEqual(now[0] * 4, 110)
+
+    def test_wait_longer_than_the_budget_gives_up_at_once(self):
+        sleeps: list[float] = []
+        with patch("news.http.httpx.get", return_value=_response(429, headers={"Retry-After": "60"})) as get:
+            with self.assertRaises(FeedFetchError) as ctx:
+                fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleeps.append)
+        self.assertEqual((get.call_count, sleeps), (1, []))
+        self.assertIn("after 1 attempts: HTTP 429", str(ctx.exception))
 
     def test_empty_body_is_rejected(self):
         with patch("news.http.httpx.get", return_value=_response(200, content=b"")):

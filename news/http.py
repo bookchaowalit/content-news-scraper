@@ -4,6 +4,10 @@ Every adapter identifies itself with the same User-Agent, uses a finite
 timeout, and retries only transient failures (timeouts, connection errors,
 HTTP 429 and 5xx) with exponential backoff. Permanent client errors such as
 403/404 fail immediately so a blocked feed is not hammered.
+
+One fetch, retries and waits included, starts nothing new after ``budget``
+seconds: the control plane stops the whole collector (four feeds, one after
+the other) at 120 s, so one slow publisher must not use up the others' time.
 """
 
 from __future__ import annotations
@@ -15,7 +19,8 @@ import httpx
 
 USER_AGENT = "book-news-scraping/1.0 (+https://github.com/bookchaowalit/content-news-scraper)"
 RSS_ACCEPT = "application/rss+xml, application/atom+xml, application/xml, text/xml"
-DEFAULT_TIMEOUT = 30.0
+DEFAULT_TIMEOUT = 10.0
+DEFAULT_BUDGET = 25.0
 DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF = 2.0
 MAX_RETRY_AFTER = 60.0
@@ -41,7 +46,9 @@ def fetch_bytes(
     timeout: float = DEFAULT_TIMEOUT,
     attempts: int = DEFAULT_ATTEMPTS,
     backoff: float = DEFAULT_BACKOFF,
+    budget: float = DEFAULT_BUDGET,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> bytes:
     """Fetch ``url`` and return a non-empty body or raise ``FeedFetchError``."""
 
@@ -49,10 +56,11 @@ def fetch_bytes(
         raise ValueError("attempts must be at least 1")
     headers = {"User-Agent": USER_AGENT, "Accept": accept}
     last_error = "unknown error"
+    end = clock() + budget
     for attempt in range(1, attempts + 1):
         delay = backoff * (2 ** (attempt - 1))
         try:
-            response = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=True)
+            response = httpx.get(url, headers=headers, timeout=min(timeout, end - clock()), follow_redirects=True)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             last_error = type(exc).__name__
         else:
@@ -65,6 +73,7 @@ def fetch_bytes(
                 if not response.content:
                     raise ValueError(f"{source} response is empty")
                 return response.content
-        if attempt < attempts:
-            sleep(delay)
-    raise FeedFetchError(f"{source} fetch failed after {attempts} attempts: {last_error}")
+        if attempt == attempts or clock() + delay >= end:
+            break
+        sleep(delay)
+    raise FeedFetchError(f"{source} fetch failed after {attempt} attempts: {last_error}")
