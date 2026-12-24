@@ -5,13 +5,14 @@ timeout, and retries only transient failures (timeouts, connection errors,
 HTTP 429 and 5xx) with exponential backoff. Permanent client errors such as
 403/404 fail immediately so a blocked feed is not hammered.
 
-One fetch, retries and waits included, starts nothing new after ``budget``
-seconds: the control plane stops the whole collector (four feeds, one after
-the other) at 120 s, so one slow publisher must not use up the others' time.
+One fetch, retries and waits included, ends after ``budget`` seconds: the
+control plane stops the whole collector (four feeds, one after the other) at
+120 s, so one slow publisher must not use up the others' time.
 """
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Callable
 
@@ -38,6 +39,32 @@ def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
     return fallback
 
 
+def _get(url: str, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
+    """``httpx.get`` that returns or raises within ``limit`` seconds of wall time.
+
+    httpx applies its timeout to each network step, so redirects or a body that trickles in can
+    take far longer. The request runs in a daemon thread that is left behind when time is up; it
+    holds nothing but its own connection and does not keep the process alive.
+    """
+    done: list[httpx.Response] = []
+    failed: list[Exception] = []
+
+    def work() -> None:
+        try:
+            done.append(httpx.get(url, headers=headers, timeout=timeout, follow_redirects=True))
+        except Exception as exc:  # noqa: BLE001 - raised again in the caller's thread
+            failed.append(exc)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if failed:
+        raise failed[0]
+    if not done:
+        raise httpx.ReadTimeout("time budget used up")
+    return done[0]
+
+
 def fetch_bytes(
     url: str,
     *,
@@ -59,8 +86,12 @@ def fetch_bytes(
     end = clock() + budget
     for attempt in range(1, attempts + 1):
         delay = backoff * (2 ** (attempt - 1))
+        left = end - clock()
+        if left <= 0:  # the wait before this attempt ran over
+            attempt -= 1
+            break
         try:
-            response = httpx.get(url, headers=headers, timeout=min(timeout, end - clock()), follow_redirects=True)
+            response = _get(url, headers, min(timeout, left), left)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             last_error = type(exc).__name__
         else:

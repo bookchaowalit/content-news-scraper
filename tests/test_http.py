@@ -1,5 +1,7 @@
 """Offline tests for the shared polite fetch helper."""
 
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +71,33 @@ class FetchBytesTests(unittest.TestCase):
                 fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleep, clock=lambda: now[0])
         # Four feeds run one after the other inside the control plane's 120 s.
         self.assertLessEqual(now[0] * 4, 110)
+
+    def test_trickling_response_is_cut_at_the_budget(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def trickle(*_args, **_kwargs):  # every network step is in time, the whole never ends
+            release.wait(5)
+            return _response(200)
+
+        started = time.monotonic()
+        with patch("news.http.httpx.get", side_effect=trickle):
+            with self.assertRaises(FeedFetchError) as ctx:
+                fetch_bytes("https://publisher.example/feed", source="Demo", budget=0.2)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIn("ReadTimeout", str(ctx.exception))
+
+    def test_overslept_wait_keeps_the_last_error(self):
+        now = [0.0]
+
+        def oversleep(_seconds):
+            now[0] = 26.0
+
+        with patch("news.http.httpx.get", return_value=_response(503)) as get:
+            with self.assertRaises(FeedFetchError) as ctx:
+                fetch_bytes("https://publisher.example/feed", source="Demo", sleep=oversleep, clock=lambda: now[0])
+        self.assertEqual(get.call_count, 1)
+        self.assertIn("after 1 attempts: HTTP 503", str(ctx.exception))
 
     def test_wait_longer_than_the_budget_gives_up_at_once(self):
         sleeps: list[float] = []
