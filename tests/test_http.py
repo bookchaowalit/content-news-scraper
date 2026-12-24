@@ -1,11 +1,16 @@
 """Offline tests for the shared polite fetch helper."""
 
+import gzip
+import threading
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from unittest.mock import patch
 
 import httpx
 
-from news.http import USER_AGENT, FeedFetchError, fetch_bytes
+from news.http import USER_AGENT, FeedFetchError, _download, fetch_bytes
 
 
 def _response(status: int, content: bytes = b"<rss/>", headers=None) -> httpx.Response:
@@ -15,17 +20,18 @@ def _response(status: int, content: bytes = b"<rss/>", headers=None) -> httpx.Re
 
 class FetchBytesTests(unittest.TestCase):
     def test_success_sends_identifying_user_agent_and_timeout(self):
-        with patch("news.http.httpx.get", return_value=_response(200)) as get:
+        with patch("news.http._download", return_value=_response(200)) as get:
             body = fetch_bytes("https://publisher.example/feed", source="Demo", sleep=lambda _s: None)
         self.assertEqual(body, b"<rss/>")
         kwargs = get.call_args.kwargs
         self.assertEqual(kwargs["headers"]["User-Agent"], USER_AGENT)
-        self.assertEqual(kwargs["timeout"], 30.0)
+        self.assertLessEqual(kwargs["timeout"], 10.0)
+        self.assertGreater(kwargs["timeout"], 9.0)
 
     def test_retries_transient_status_then_succeeds(self):
         sleeps: list[float] = []
         responses = [_response(503), _response(429, headers={"Retry-After": "5"}), _response(200)]
-        with patch("news.http.httpx.get", side_effect=responses) as get:
+        with patch("news.http._download", side_effect=responses) as get:
             body = fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleeps.append)
         self.assertEqual(body, b"<rss/>")
         self.assertEqual(get.call_count, 3)
@@ -33,7 +39,7 @@ class FetchBytesTests(unittest.TestCase):
 
     def test_retries_timeouts_and_gives_up(self):
         sleeps: list[float] = []
-        with patch("news.http.httpx.get", side_effect=httpx.ReadTimeout("slow")) as get:
+        with patch("news.http._download", side_effect=httpx.ReadTimeout("slow")) as get:
             with self.assertRaises(FeedFetchError) as ctx:
                 fetch_bytes("https://publisher.example/feed", source="Demo", attempts=3, sleep=sleeps.append)
         self.assertEqual(get.call_count, 3)
@@ -41,7 +47,7 @@ class FetchBytesTests(unittest.TestCase):
         self.assertIn("ReadTimeout", str(ctx.exception))
 
     def test_permanent_client_error_is_not_retried(self):
-        with patch("news.http.httpx.get", return_value=_response(403)) as get:
+        with patch("news.http._download", return_value=_response(403)) as get:
             with self.assertRaises(httpx.HTTPStatusError):
                 fetch_bytes("https://publisher.example/feed", source="Demo", sleep=lambda _s: None)
         self.assertEqual(get.call_count, 1)
@@ -49,12 +55,151 @@ class FetchBytesTests(unittest.TestCase):
     def test_retry_after_is_capped(self):
         sleeps: list[float] = []
         responses = [_response(429, headers={"Retry-After": "3600"}), _response(200)]
-        with patch("news.http.httpx.get", side_effect=responses):
-            fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleeps.append)
+        with patch("news.http._download", side_effect=responses):
+            fetch_bytes("https://publisher.example/feed", source="Demo", budget=120, sleep=sleeps.append)
         self.assertEqual(sleeps, [60.0])
 
+    def test_slow_publisher_stops_within_the_budget(self):
+        now = [0.0]
+
+        def slow(*_args, timeout, **_kwargs):
+            now[0] += timeout
+            raise httpx.ReadTimeout("slow")
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with patch("news.http._download", side_effect=slow):
+            with self.assertRaises(FeedFetchError):
+                fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleep, clock=lambda: now[0])
+        # Four feeds run one after the other inside the control plane's 120 s.
+        self.assertLessEqual(now[0] * 4, 110)
+
+    def test_trickling_response_is_cut_at_the_budget_and_closed(self):
+        closed = threading.Event()
+
+        class Trickle(httpx.SyncByteStream):  # every read is in time, the whole body never ends
+            def __iter__(self):
+                while True:
+                    time.sleep(0.01)
+                    yield b"x"
+
+            def close(self):
+                closed.set()
+
+        started = time.monotonic()
+        with patch("news.http.httpx.HTTPTransport.handle_request", return_value=httpx.Response(200, stream=Trickle())):
+            with self.assertRaises(FeedFetchError) as ctx:
+                fetch_bytes("https://publisher.example/feed", source="Demo", budget=0.3)
+            self.assertTrue(closed.wait(2))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIn("ReadTimeout", str(ctx.exception))
+
+    def test_slow_error_body_does_not_hide_retry_after(self):
+        class Never(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("the body of a 429 is not read")
+
+        limited = httpx.Response(429, headers={"Retry-After": "60"}, stream=Never())
+        with patch("news.http.httpx.HTTPTransport.handle_request", return_value=limited) as send:
+            for _ in range(2):
+                with self.assertRaises(FeedFetchError):
+                    fetch_bytes("https://publisher.example/feed", source="Demo")
+        self.assertEqual(send.call_count, 1)
+
+    def test_redirect_is_followed_but_not_after_the_limit(self):
+        def answer(request):
+            if request.url.path == "/feed":
+                time.sleep(pause)
+                return httpx.Response(302, headers={"Location": "/new"})
+            return httpx.Response(200, content=b"<rss/>")
+
+        with patch("news.http.httpx.HTTPTransport.handle_request", side_effect=answer) as send:
+            pause = 0.0
+            response = _download("https://publisher.example/feed", headers={}, timeout=1, limit=5)
+            self.assertEqual((response.content, send.call_count), (b"<rss/>", 2))
+            pause = 0.1
+            with self.assertRaises(httpx.ReadTimeout):
+                _download("https://publisher.example/feed", headers={}, timeout=1, limit=0.05)
+            self.assertEqual(send.call_count, 3)
+
+    def test_late_headers_do_not_start_the_body(self):
+        class Never(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("the body is not read after the limit")
+
+        def late(_request):
+            time.sleep(0.1)
+            return httpx.Response(200, stream=Never())
+
+        with patch("news.http.httpx.HTTPTransport.handle_request", side_effect=late):
+            with self.assertRaises(httpx.ReadTimeout):
+                _download("https://publisher.example/feed", headers={}, timeout=1, limit=0.05)
+
+    def test_retry_after_may_be_a_date(self):
+        when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=50), usegmt=True)
+        waits: list[float] = []
+        answers = [_response(429, headers={"Retry-After": when}), _response(200)]
+        with patch("news.http._download", side_effect=answers):
+            fetch_bytes("https://publisher.example/feed", source="Demo", budget=120, sleep=waits.append)
+        self.assertGreater(waits[0], 45)
+        self.assertLessEqual(waits[0], 50)
+
+    def test_stalled_lookup_does_not_outlast_the_budget(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started = time.monotonic()
+        with patch("news.http._download", side_effect=lambda *_a, **_k: release.wait(10)):
+            with self.assertRaises(FeedFetchError):
+                fetch_bytes("https://publisher.example/feed", source="Demo", budget=0.2)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_compressed_body_and_retry_after_survive_the_download(self):
+        packed = httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=gzip.compress(b"<rss/>"))
+        with patch("news.http.httpx.HTTPTransport.handle_request", return_value=packed):
+            self.assertEqual(fetch_bytes("https://publisher.example/feed", source="Demo"), b"<rss/>")
+
+    def test_overslept_wait_keeps_the_last_error(self):
+        now = [0.0]
+
+        def oversleep(_seconds):
+            now[0] = 26.0
+
+        with patch("news.http._download", return_value=_response(503)) as get:
+            with self.assertRaises(FeedFetchError) as ctx:
+                fetch_bytes("https://publisher.example/feed", source="Demo", sleep=oversleep, clock=lambda: now[0])
+        self.assertEqual(get.call_count, 1)
+        self.assertIn("after 1 attempts: HTTP 503", str(ctx.exception))
+
+    def test_wait_longer_than_the_budget_gives_up_at_once(self):
+        sleeps: list[float] = []
+        with patch("news.http._download", return_value=_response(429, headers={"Retry-After": "60"})) as get:
+            with self.assertRaises(FeedFetchError) as ctx:
+                fetch_bytes("https://publisher.example/feed", source="Demo", sleep=sleeps.append)
+        self.assertEqual((get.call_count, sleeps), (1, []))
+        self.assertIn("after 1 attempts: HTTP 429", str(ctx.exception))
+
+    def test_a_rerun_does_not_ask_again_before_retry_after_ends(self):
+        limited = _response(429, headers={"Retry-After": "60"})
+        with patch("news.http._download", return_value=limited) as get:
+            for _ in range(2):  # the control plane reruns the collector a second later
+                with self.assertRaises(FeedFetchError) as ctx:
+                    fetch_bytes("https://publisher.example/feed", source="Demo", sleep=lambda _s: None)
+        self.assertEqual(get.call_count, 1)
+        self.assertIn("asked to wait", str(ctx.exception))
+
+    def test_retry_after_of_the_last_attempt_is_kept(self):
+        limited = _response(429, headers={"Retry-After": "5"})
+        waits: list[float] = []
+        with patch("news.http._download", return_value=limited):
+            for _ in range(2):
+                with self.assertRaises(FeedFetchError):
+                    fetch_bytes("https://publisher.example/feed", source="Demo", attempts=1, sleep=waits.append)
+        self.assertEqual(len(waits), 1)
+        self.assertGreater(waits[0], 4)
+
     def test_empty_body_is_rejected(self):
-        with patch("news.http.httpx.get", return_value=_response(200, content=b"")):
+        with patch("news.http._download", return_value=_response(200, content=b"")):
             with self.assertRaises(ValueError):
                 fetch_bytes("https://publisher.example/feed", source="Demo", sleep=lambda _s: None)
 
