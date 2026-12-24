@@ -12,8 +12,12 @@ control plane stops the whole collector (four feeds, one after the other) at
 
 from __future__ import annotations
 
-import threading
+import asyncio
+import hashlib
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Callable
 
 import httpx
@@ -40,29 +44,40 @@ def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
 
 
 def _get(url: str, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
-    """``httpx.get`` that returns or raises within ``limit`` seconds of wall time.
+    """GET that returns or raises within ``limit`` seconds of wall time.
 
     httpx applies its timeout to each network step, so redirects or a body that trickles in can
-    take far longer. The request runs in a daemon thread that is left behind when time is up; it
-    holds nothing but its own connection and does not keep the process alive.
+    take far longer. At the limit the request is cancelled and its connection closed.
     """
-    done: list[httpx.Response] = []
-    failed: list[Exception] = []
 
-    def work() -> None:
-        try:
-            done.append(httpx.get(url, headers=headers, timeout=timeout, follow_redirects=True))
-        except Exception as exc:  # noqa: BLE001 - raised again in the caller's thread
-            failed.append(exc)
+    async def fetch() -> httpx.Response:
+        async with asyncio.timeout(limit), httpx.AsyncClient() as client:
+            return await client.get(url, headers=headers, timeout=timeout, follow_redirects=True)
 
-    thread = threading.Thread(target=work, daemon=True)
-    thread.start()
-    thread.join(limit)
-    if failed:
-        raise failed[0]
-    if not done:
-        raise httpx.ReadTimeout("time budget used up")
-    return done[0]
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:  # the adapters call this from inside their own event loop
+            return pool.submit(asyncio.run, fetch()).result()
+    except TimeoutError as exc:
+        raise httpx.ReadTimeout("time budget used up") from exc
+
+
+def _cooldown_file(url: str) -> Path:
+    return Path(tempfile.gettempdir()) / f"book-news-cooldown-{hashlib.sha256(url.encode()).hexdigest()[:16]}"
+
+
+def _cooldown_left(url: str) -> float:
+    """Seconds left of a Retry-After an earlier run could not wait out (the control plane reruns at once)."""
+    try:
+        return min(float(_cooldown_file(url).read_text()) - time.time(), MAX_RETRY_AFTER)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _save_cooldown(url: str, seconds: float) -> None:
+    try:
+        _cooldown_file(url).write_text(str(time.time() + seconds))
+    except OSError:
+        pass  # only a courtesy to the publisher: the fetch has failed either way
 
 
 def fetch_bytes(
@@ -83,7 +98,12 @@ def fetch_bytes(
         raise ValueError("attempts must be at least 1")
     headers = {"User-Agent": USER_AGENT, "Accept": accept}
     last_error = "unknown error"
+    cooldown = _cooldown_left(url)
+    if cooldown >= budget:
+        raise FeedFetchError(f"{source} fetch not tried: the publisher asked to wait {cooldown:.0f} s more")
     end = clock() + budget
+    if cooldown > 0:
+        sleep(cooldown)
     for attempt in range(1, attempts + 1):
         delay = backoff * (2 ** (attempt - 1))
         left = end - clock()
@@ -99,6 +119,8 @@ def fetch_bytes(
             if status in RETRYABLE_STATUS:
                 last_error = f"HTTP {status}"
                 delay = _retry_after_seconds(response, delay)
+                if "Retry-After" in response.headers and clock() + delay >= end:
+                    _save_cooldown(url, delay)
             else:
                 response.raise_for_status()
                 if not response.content:
