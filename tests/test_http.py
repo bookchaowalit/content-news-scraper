@@ -1,6 +1,8 @@
 """Offline tests for the shared polite fetch helper."""
 
+import asyncio
 import gzip
+import socket
 import threading
 import time
 import unittest
@@ -10,7 +12,9 @@ from unittest.mock import patch
 
 import httpx
 
-from news.http import USER_AGENT, FeedFetchError, _download, fetch_bytes
+from news.http import USER_AGENT, FeedFetchError, _get, fetch_bytes
+
+SEND = "news.http.httpx.AsyncHTTPTransport.handle_async_request"
 
 
 def _response(status: int, content: bytes = b"<rss/>", headers=None) -> httpx.Response:
@@ -78,63 +82,63 @@ class FetchBytesTests(unittest.TestCase):
     def test_trickling_response_is_cut_at_the_budget_and_closed(self):
         closed = threading.Event()
 
-        class Trickle(httpx.SyncByteStream):  # every read is in time, the whole body never ends
-            def __iter__(self):
+        class Trickle(httpx.AsyncByteStream):  # every read is in time, the whole body never ends
+            async def __aiter__(self):
                 while True:
-                    time.sleep(0.01)
+                    await asyncio.sleep(0.01)
                     yield b"x"
 
-            def close(self):
+            async def aclose(self):
                 closed.set()
 
         started = time.monotonic()
-        with patch("news.http.httpx.HTTPTransport.handle_request", return_value=httpx.Response(200, stream=Trickle())):
+        with patch(SEND, return_value=httpx.Response(200, stream=Trickle())):
             with self.assertRaises(FeedFetchError) as ctx:
                 fetch_bytes("https://publisher.example/feed", source="Demo", budget=0.3)
-            self.assertTrue(closed.wait(2))
+        self.assertTrue(closed.is_set())  # closed before the fetch returns
         self.assertLess(time.monotonic() - started, 2)
         self.assertIn("ReadTimeout", str(ctx.exception))
 
-    def test_slow_error_body_does_not_hide_retry_after(self):
-        class Never(httpx.SyncByteStream):
-            def __iter__(self):
-                raise AssertionError("the body of a 429 is not read")
+    def test_error_body_is_not_read(self):
+        class Never(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                raise AssertionError("the body of an error is not read")
+                yield b""
 
         limited = httpx.Response(429, headers={"Retry-After": "60"}, stream=Never())
-        with patch("news.http.httpx.HTTPTransport.handle_request", return_value=limited) as send:
+        with patch(SEND, return_value=limited) as send:
             for _ in range(2):
                 with self.assertRaises(FeedFetchError):
                     fetch_bytes("https://publisher.example/feed", source="Demo")
         self.assertEqual(send.call_count, 1)
+        for status in (403, 404):
+            with patch(SEND, return_value=httpx.Response(status, stream=Never())):
+                with self.assertRaises(httpx.HTTPStatusError):
+                    fetch_bytes(f"https://publisher.example/{status}", source="Demo")
 
-    def test_redirect_is_followed_but_not_after_the_limit(self):
+    def test_redirects_are_followed_up_to_the_httpx_default(self):
         def answer(request):
-            if request.url.path == "/feed":
-                time.sleep(pause)
-                return httpx.Response(302, headers={"Location": "/new"})
+            hop = int(request.url.path.strip("/"))
+            if hop < hops:
+                return httpx.Response(302, headers={"Location": f"/{hop + 1}"})
             return httpx.Response(200, content=b"<rss/>")
 
-        with patch("news.http.httpx.HTTPTransport.handle_request", side_effect=answer) as send:
-            pause = 0.0
-            response = _download("https://publisher.example/feed", headers={}, timeout=1, limit=5)
-            self.assertEqual((response.content, send.call_count), (b"<rss/>", 2))
-            pause = 0.1
+        with patch(SEND, side_effect=answer):
+            hops = 20
+            self.assertEqual(_get("https://publisher.example/0", {}, 1, 5).content, b"<rss/>")
+            hops = 21
+            with self.assertRaises(httpx.TooManyRedirects):
+                _get("https://publisher.example/0", {}, 1, 5)
+
+    def test_no_redirect_hop_after_the_limit(self):
+        async def late(_request):
+            await asyncio.sleep(0.5)
+            return httpx.Response(302, headers={"Location": "/new"})
+
+        with patch(SEND, side_effect=late) as send:
             with self.assertRaises(httpx.ReadTimeout):
-                _download("https://publisher.example/feed", headers={}, timeout=1, limit=0.05)
-            self.assertEqual(send.call_count, 3)
-
-    def test_late_headers_do_not_start_the_body(self):
-        class Never(httpx.SyncByteStream):
-            def __iter__(self):
-                raise AssertionError("the body is not read after the limit")
-
-        def late(_request):
-            time.sleep(0.1)
-            return httpx.Response(200, stream=Never())
-
-        with patch("news.http.httpx.HTTPTransport.handle_request", side_effect=late):
-            with self.assertRaises(httpx.ReadTimeout):
-                _download("https://publisher.example/feed", headers={}, timeout=1, limit=0.05)
+                _get("https://publisher.example/feed", {}, 1, 0.05)
+        self.assertEqual(send.call_count, 1)
 
     def test_retry_after_may_be_a_date(self):
         when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=50), usegmt=True)
@@ -145,18 +149,29 @@ class FetchBytesTests(unittest.TestCase):
         self.assertGreater(waits[0], 45)
         self.assertLessEqual(waits[0], 50)
 
-    def test_stalled_lookup_does_not_outlast_the_budget(self):
-        release = threading.Event()
+    def test_stalled_lookup_is_cancelled_and_nothing_connects_later(self):
+        release, returned = threading.Event(), threading.Event()
         self.addCleanup(release.set)
+
+        def stalled(*_args, **_kwargs):
+            release.wait(10)
+            returned.set()
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9))]
+
         started = time.monotonic()
-        with patch("news.http._download", side_effect=lambda *_a, **_k: release.wait(10)):
-            with self.assertRaises(FeedFetchError):
-                fetch_bytes("https://publisher.example/feed", source="Demo", budget=0.2)
-        self.assertLess(time.monotonic() - started, 2)
+        with patch.dict("os.environ", clear=True), patch("news.http.socket.getaddrinfo", side_effect=stalled):
+            with patch("socket.socket.connect") as connect:
+                with self.assertRaises(FeedFetchError):
+                    fetch_bytes("http://publisher.example/feed", source="Demo", budget=0.2)
+                self.assertLess(time.monotonic() - started, 2)
+                release.set()
+                self.assertTrue(returned.wait(2))
+                time.sleep(0.05)
+        connect.assert_not_called()
 
     def test_compressed_body_and_retry_after_survive_the_download(self):
         packed = httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=gzip.compress(b"<rss/>"))
-        with patch("news.http.httpx.HTTPTransport.handle_request", return_value=packed):
+        with patch(SEND, return_value=packed):
             self.assertEqual(fetch_bytes("https://publisher.example/feed", source="Demo"), b"<rss/>")
 
     def test_overslept_wait_keeps_the_last_error(self):

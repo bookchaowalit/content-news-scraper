@@ -12,9 +12,12 @@ control plane stops the whole collector (four feeds, one after the other) at
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
@@ -29,7 +32,7 @@ DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF = 2.0
 MAX_RETRY_AFTER = 60.0
 COOLDOWN_DIR = Path.home() / ".cache" / "book-news-scraping" / "cooldown"
-MAX_REDIRECTS = 5
+MAX_REDIRECTS = 20  # httpx's own default
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
@@ -48,54 +51,70 @@ def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
     return min(max(wait, 0.0), MAX_RETRY_AFTER)
 
 
-def _download(url: str, *, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
-    """GET that starts no step after ``limit`` seconds; the connection is closed then."""
-    end = time.monotonic() + limit
-    with httpx.Client(headers=headers, timeout=timeout) as client:
+class _Loop(asyncio.SelectorEventLoop):
+    """Event loop whose DNS lookup runs in a daemon thread, so a stalled one never holds up exit."""
+
+    async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
+        found = self.create_future()
+
+        def settle(result: list, error: Exception | None) -> None:
+            if found.done():  # cancelled at the limit: nothing connects
+                return
+            if error is None:
+                found.set_result(result)
+            else:
+                found.set_exception(error)
+
+        def look_up() -> None:
+            result: list = []
+            error = None
+            try:
+                result = socket.getaddrinfo(host, port, family, type, proto, flags)
+            except Exception as exc:  # noqa: BLE001 - raised again in the loop
+                error = exc
+            try:
+                self.call_soon_threadsafe(settle, result, error)
+            except RuntimeError:
+                pass  # the fetch gave up and the loop is closed
+
+        threading.Thread(target=look_up, daemon=True).start()
+        return await found
+
+
+async def _download(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
+    """GET following redirects; only a successful answer has its body read."""
+    async with httpx.AsyncClient(headers=headers, timeout=timeout) as client:
         for _ in range(MAX_REDIRECTS + 1):
-            if time.monotonic() >= end:
-                raise httpx.ReadTimeout("time budget used up")
-            with client.stream("GET", url) as response:
-                if time.monotonic() >= end and response.status_code not in RETRYABLE_STATUS:
-                    raise httpx.ReadTimeout("time budget used up")
+            async with client.stream("GET", url) as response:
                 if response.next_request is not None:  # its body is not needed
                     url = str(response.next_request.url)
                     continue
                 kept = {k: v for k, v in response.headers.items() if k.lower() == "retry-after"}
-                body = bytearray()
-                if response.status_code not in RETRYABLE_STATUS:  # those are decided by the headers alone
-                    for chunk in response.iter_bytes():
-                        body += chunk
-                        if time.monotonic() >= end:
-                            raise httpx.ReadTimeout("time budget used up")
-                return httpx.Response(response.status_code, headers=kept, content=bytes(body), request=response.request)
+                # An error is decided by its status and headers alone.
+                body = await response.aread() if response.is_success else b""
+                return httpx.Response(response.status_code, headers=kept, content=body, request=response.request)
     raise httpx.TooManyRedirects("too many redirects")
 
 
 def _get(url: str, headers: dict[str, str], timeout: float, limit: float) -> httpx.Response:
-    """``_download`` that returns or raises within ``limit`` seconds of wall time.
+    """``_download`` cancelled after ``limit`` seconds of wall time, its connection closed.
 
-    httpx applies its timeout to each network step and none to the DNS lookup, so the download runs
-    in a daemon thread. One left behind ends by itself at its next network step or timeout, and it
-    does not keep the process alive.
+    httpx applies its timeout to each network step and none to the DNS lookup, so the whole download
+    is one asyncio task: once cancelled it sends nothing more. Its loop runs in a worker thread
+    because the adapters call this from inside their own event loop.
     """
-    done: list[httpx.Response] = []
-    failed: list[Exception] = []
 
-    def work() -> None:
+    def work() -> httpx.Response:
+        loop = _Loop()
         try:
-            done.append(_download(url, headers=headers, timeout=timeout, limit=limit))
-        except Exception as exc:  # noqa: BLE001 - raised again in the caller's thread
-            failed.append(exc)
+            return loop.run_until_complete(asyncio.wait_for(_download(url, headers=headers, timeout=timeout), limit))
+        except asyncio.TimeoutError as exc:  # not the builtin TimeoutError before Python 3.11
+            raise httpx.ReadTimeout("time budget used up") from exc
+        finally:
+            loop.close()
 
-    thread = threading.Thread(target=work, daemon=True)
-    thread.start()
-    thread.join(limit)
-    if failed:
-        raise failed[0]
-    if not done:
-        raise httpx.ReadTimeout("time budget used up")
-    return done[0]
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        return worker.submit(work).result()
 
 
 def _cooldown_file(url: str) -> Path:
