@@ -92,7 +92,7 @@ class OptionalFeedTests(unittest.TestCase):
     def test_run_writes_raw_snapshot_and_history_under_the_feed_key(self):
         raw = (FIXTURES / "bangkok_post_tech.xml").read_bytes()
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("news.http.httpx.get", return_value=FakeResponse(raw)):
+            with patch("news.http._download", return_value=FakeResponse(raw)):
                 result = asyncio.run(BangkokPostTechScraper(limit=10, output_dir=temp_dir).run())
             out = Path(temp_dir)
             self.assertEqual(result[0]["source"], "bangkok_post_tech")

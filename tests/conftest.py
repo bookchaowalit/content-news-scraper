@@ -23,3 +23,9 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect_ex", _blocked)
     monkeypatch.setattr(socket, "create_connection", _blocked)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _own_cooldowns(monkeypatch, tmp_path):
+    """No test reads or leaves a publisher cooldown of a real capture."""
+    monkeypatch.setattr("news.http.COOLDOWN_DIR", tmp_path / "cooldown")
