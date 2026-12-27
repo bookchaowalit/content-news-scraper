@@ -27,7 +27,7 @@ def _load_product_store():
         scripts = Path(root).expanduser().resolve() / "infra" / "scripts"
         if (scripts / "data_lake" / "product_store.py").is_file() and str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
-    from data_lake import product_store as ps  # type: ignore
+    from data_lake import product_store as ps  # type: ignore[import-untyped]
 
     return ps
 
@@ -47,7 +47,7 @@ def _lake_uri() -> Optional[str]:
 
 
 def _contract():
-    from data_lake.product_adapter import LakeProductContract  # type: ignore
+    from data_lake.product_adapter import LakeProductContract  # type: ignore[import-untyped]
 
     return LakeProductContract(
         source=config.LAKE_SOURCE,
